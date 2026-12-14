@@ -193,6 +193,31 @@ fn stall_threshold_ns(device_buffer_frames: u32, sample_rate: i32) -> u64 {
     buffer_ns.max(STALL_AFTER_NS)
 }
 
+/// How long the device may take nothing — or the caller may go without reporting —
+/// before what is queued is treated as lost rather than delayed: twice the pipeline's
+/// own depth, which is its buffer, its ring and one period.
+///
+/// A container frozen by an overlay or quick menu stops every thread in the process —
+/// the writer included — so the device drains what it has and then sits idle while the
+/// app's writes pile up. When the process resumes that queued audio is stale: it was
+/// meant for a moment that has passed. The pipeline holds `device buffer + ring + one
+/// period`; if the device has taken nothing for longer than that whole depth takes to
+/// play, nothing still queued can be played on time. Twice, so an ordinary scheduling
+/// hiccup inside the pipeline is never mistaken for an outage.
+fn stale_threshold_ns(
+    device_buffer_frames: u32,
+    ring_frames: u32,
+    period_frames: u32,
+    sample_rate: i32,
+) -> u64 {
+    if sample_rate <= 0 {
+        return STALL_AFTER_NS;
+    }
+    let depth = device_buffer_frames as u64 + ring_frames as u64 + period_frames as u64;
+    let depth_ns = depth.saturating_mul(2_000_000_000) / sample_rate as u64;
+    depth_ns.max(STALL_AFTER_NS)
+}
+
 /// The engine, seen from the ring: pull a block, leave the rest silent.
 ///
 /// The engine zero-fills its staging block before calling this, so a short pull
@@ -406,6 +431,13 @@ pub struct Pcm {
     max_step: AtomicU32,
     /// The last position reported to libasound, which is what a step is measured from.
     last_reported: AtomicU64,
+    /// How long the device must have taken nothing — or `position` must not have been
+    /// asked — before what is queued is treated as lost instead of delayed. Set at
+    /// `hw_params`, because every number in it comes from libasound's own negotiation.
+    stale_after_ns: AtomicU64,
+    /// When `position` was last asked. A gap here is the calling thread having been
+    /// stopped — the container freeze itself, before any audio clock can say so.
+    last_queried_ns: AtomicU64,
     /// Writes that could not take everything the app offered, and the frames left
     /// behind. A short write is back-pressure the app must wait out; if it happens while
     /// a device is taking audio it means the ring was full for a whole wait, and the
@@ -505,6 +537,8 @@ impl Pcm {
             xruns: Arc::new(AtomicU32::new(0)),
             max_step: AtomicU32::new(0),
             last_reported: AtomicU64::new(0),
+            stale_after_ns: AtomicU64::new(STALL_AFTER_NS),
+            last_queried_ns: AtomicU64::new(0),
             shortfalls: AtomicU64::new(0),
             short_frames: AtomicU64::new(0),
             dump: crate::dump::Dump::new(),
@@ -693,11 +727,20 @@ impl Pcm {
         let period = self.period_frames.load(Ordering::Acquire) as u64;
         let avail = self.avail_frame_target(room, period);
         let lag = room.saturating_sub(avail);
-        counter
+        let accepted = self.accepted_frames.load(Ordering::Acquire);
+        let played = counter
             .saturating_sub(base)
             .saturating_sub(lag)
-            .saturating_add(self.dropped_frames.load(Ordering::Acquire))
-            .min(self.accepted_frames.load(Ordering::Acquire))
+            .saturating_add(self.dropped_frames.load(Ordering::Acquire));
+        // Never further behind the app's write pointer than the steady-state lag. A
+        // position that lags by more hands libasound less room than the credit it
+        // granted, and winealsa's next GetBuffer then fails with
+        // AUDCLNT_E_BUFFER_TOO_LARGE — which its caller treats as fatal. That cannot
+        // happen while a device is consuming one period per period; it happens the
+        // moment the device stops for a container freeze and the app keeps writing.
+        // The ring is the backpressure that bounds this: frames past the credit wait in
+        // `push_blocking` rather than being counted as available.
+        played.max(accepted.saturating_sub(lag)).min(accepted)
     }
 
     /// Frames the device has played since the current segment began, from
@@ -710,23 +753,60 @@ impl Pcm {
     /// `appl_ptr - hw_ptr` from this, and the app then writes where the buffer is not.
     fn position(&self) -> u64 {
         let base = self.base_frames.load(Ordering::Acquire);
-        let counter = self
+        let (counter, delivered) = self
             .with_engine(|engine| {
-                if played_position() {
+                let counter = if played_position() {
                     engine
                         .played_frames()
                         .unwrap_or_else(|| engine.stats().frames)
                 } else {
                     engine.stats().frames
-                }
+                };
+                (counter, engine.stats().frames)
             })
-            .unwrap_or(base);
-        let position = self.step_towards(self.raw_position(counter, base));
-        let delivered = self
-            .with_engine(|engine| engine.stats().frames)
-            .unwrap_or(0);
+            .unwrap_or((base, 0));
+        if self.after_freeze() {
+            self.forget_frozen_queue();
+        }
         self.note_progress(delivered);
-        position
+        self.step_towards(self.raw_position(counter, base))
+    }
+
+    /// Whether the caller itself was stopped: this report arrives a whole pipeline
+    /// depth after the previous one, which a running thread cannot do.
+    ///
+    /// This is the immediate, unambiguous signature of a container freeze. A stalled
+    /// *device* is the engine's business and is answered by a rebuild; a stalled
+    /// *caller* means every thread was frozen, so the audio queued before it is stale
+    /// and the room libasound believes the app has is wrong. Detecting it here rather
+    /// than from how long the device has taken nothing matters: the rebuild begins
+    /// within milliseconds of the resume, and one callback is all it takes to reset a
+    /// "device is quiet" clock before the app's next GetBuffer.
+    fn after_freeze(&self) -> bool {
+        let now = now_ns();
+        let last = self.last_queried_ns.swap(now, Ordering::AcqRel);
+        last != 0
+            && self.running.load(Ordering::Acquire)
+            && now.saturating_sub(last) > self.stale_after_ns.load(Ordering::Relaxed)
+    }
+
+    /// What a freeze leaves behind: a queue the device never played, and a read
+    /// position that stopped where it was when the process stopped.
+    ///
+    /// Every thread stops, so the device drains and idles while the app's writes pile
+    /// up. What is still queued was meant to play during the gap the listener has
+    /// already heard, so it is dropped rather than replayed late; the reported position
+    /// is kept within one credit of the app's write pointer by [`Pcm::raw_position`],
+    /// which is what stops winealsa's next `GetBuffer` from failing with
+    /// `AUDCLNT_E_BUFFER_TOO_LARGE` — a fatal error for the game's spatial audio
+    /// stream, leaving it silent for the rest of the session.
+    fn forget_frozen_queue(&self) {
+        self.ring().clear();
+        self.wake.signal();
+        trace!(
+            "stall: dropped the frozen queue at {} frames written",
+            self.accepted_frames.load(Ordering::Acquire)
+        );
     }
 
     /// Notices a position that has stopped moving while audio is supposedly playing.
@@ -915,6 +995,16 @@ pub unsafe extern "C" fn gnaudio_alsa_hw_params(
                 stall_threshold_ns(granted.device_buffer_frames, granted.sample_rate),
                 Ordering::Release,
             );
+            pcm.stale_after_ns.store(
+                stale_threshold_ns(
+                    granted.device_buffer_frames,
+                    ring_frames,
+                    period,
+                    granted.sample_rate,
+                ),
+                Ordering::Release,
+            );
+            pcm.last_queried_ns.store(0, Ordering::Release);
             pcm.wait_ns.store(
                 device_buffer_ns(granted.device_buffer_frames, granted.sample_rate),
                 Ordering::Release,
@@ -994,6 +1084,8 @@ pub unsafe extern "C" fn gnaudio_alsa_prepare(pcm: *mut Pcm) -> c_int {
         // that keeps the reported position behind the app's own write pointer.
         pcm.last_reported.store(0, Ordering::Release);
         pcm.accepted_frames.store(0, Ordering::Release);
+        pcm.last_queried_ns.store(0, Ordering::Release);
+        pcm.last_advance_ns.store(now_ns(), Ordering::Release);
     }
     pcm.ring().clear();
     // A writer waiting on room is waiting for a state it can no longer reach.
@@ -1480,6 +1572,30 @@ mod tests {
     }
 
     #[test]
+    fn the_reported_position_never_lags_more_than_the_steady_credit() {
+        // A device that has stopped taking audio while the app keeps writing would
+        // otherwise leave the reported position behind by more than the credit
+        // libasound granted, and winealsa's next GetBuffer would fail with
+        // AUDCLNT_E_BUFFER_TOO_LARGE. Padding is capped at the credit: anything more
+        // waits in the ring's blocking push instead of being reported as room.
+        let pcm = Pcm::new();
+        pcm.buffer_size.store(1_920, Ordering::Release);
+        pcm.period_frames.store(480, Ordering::Release);
+        pcm.avail_frames.store(960, Ordering::Release);
+        pcm.accepted_frames.store(2_400, Ordering::Release);
+
+        // The device has delivered nothing; the app has written 2 400 frames.
+        assert_eq!(pcm.raw_position(0, 0), 2_400 - 960);
+        // Padding beyond the credit — libasound would see avail = 0 here and
+        // winealsa would refuse the write — cannot be reported.
+        pcm.accepted_frames.store(3_360, Ordering::Release);
+        assert_eq!(pcm.raw_position(0, 0), 3_360 - 960);
+        // And it still never passes the write pointer.
+        pcm.accepted_frames.store(480, Ordering::Release);
+        assert_eq!(pcm.raw_position(9_600, 0), 480);
+    }
+
+    #[test]
     fn the_reported_position_never_passes_what_the_app_has_written() {
         // `avail` is `buffer_size - (appl_ptr - hw_ptr)`, so a position past `appl_ptr`
         // makes it come back larger than the buffer — which no card can answer, and which
@@ -1569,6 +1685,94 @@ mod tests {
         assert_eq!(stall_threshold_ns(2976, 48_000), 124_000_000);
         // A tiny buffer never makes the threshold uselessly fine.
         assert_eq!(stall_threshold_ns(96, 48_000), STALL_AFTER_NS);
+    }
+
+    #[test]
+    fn the_stale_threshold_is_twice_the_whole_pipeline_depth() {
+        // The measured geometry: 192 frame device buffer, 960 frame ring, 480 frame
+        // period. Twice that depth is 68 ms — long enough that nothing inside the
+        // pipeline can be mistaken for an outage, short enough that a five second
+        // container freeze is far past it.
+        assert_eq!(stale_threshold_ns(192, 960, 480, 48_000), 68_000_000);
+        // Grows with the pipeline.
+        assert!(
+            stale_threshold_ns(1920, 960, 480, 48_000) > stale_threshold_ns(192, 960, 480, 48_000)
+        );
+        // A nonsense rate keeps the floor rather than dividing by it.
+        assert_eq!(stale_threshold_ns(192, 960, 480, 0), STALL_AFTER_NS);
+    }
+
+    #[test]
+    fn a_frozen_queue_is_dropped_and_a_short_pause_is_not() {
+        // What the app wrote while the process was stopped was never played and must
+        // not be replayed late; what a freeze leaves queued is cleared, and the room
+        // libasound sees is restored by the credit bound on `raw_position`.
+        let pcm = Pcm::new();
+        *pcm.ring.lock().unwrap() = Arc::new(Ring::new(960, 2));
+        pcm.ring().push(&vec![0.25; 480 * 2]);
+        assert_eq!(pcm.ring().available_frames(), 480);
+
+        pcm.running.store(true, Ordering::Release);
+        pcm.buffer_size.store(1_920, Ordering::Release);
+        pcm.period_frames.store(480, Ordering::Release);
+        pcm.avail_frames.store(960, Ordering::Release);
+        pcm.stale_after_ns.store(68_000_000, Ordering::Release);
+        pcm.accepted_frames.store(2_400, Ordering::Release);
+
+        pcm.forget_frozen_queue();
+        assert_eq!(pcm.ring().available_frames(), 0, "the stale queue is gone");
+        // The reported position sits at the steady-state lag behind what the app
+        // wrote, which is exactly where it sits while playing.
+        assert_eq!(pcm.raw_position(1_440, 0), 2_400 - 960);
+
+        // A ten millisecond step is not a freeze, so nothing is dropped.
+        pcm.ring().push(&vec![0.25; 480 * 2]);
+        pcm.last_queried_ns
+            .store(now_ns().saturating_sub(10_000_000), Ordering::Release);
+        assert!(!pcm.after_freeze());
+        assert_eq!(pcm.ring().available_frames(), 480);
+    }
+
+    #[test]
+    fn a_short_pause_never_arms_a_drop() {
+        // Ten milliseconds of stillness is a scheduling hiccup, not an outage: the
+        // pipeline still holds more than that, so nothing may be thrown away. Only the
+        // gap between two reports can say the caller itself was frozen.
+        let pcm = Pcm::new();
+        pcm.running.store(true, Ordering::Release);
+        pcm.stale_after_ns.store(68_000_000, Ordering::Release);
+        pcm.last_queried_ns
+            .store(now_ns().saturating_sub(10_000_000), Ordering::Release);
+        assert!(!pcm.after_freeze());
+    }
+
+    #[test]
+    fn a_gap_between_reports_is_the_freeze_itself() {
+        // The caller of `position` is winealsa's tick, every 5 ms. A report arriving a
+        // pipeline depth after the last one means that thread was stopped — every
+        // thread in the process was — and that is known on the very first report after
+        // the resume, before the engine has rebuilt anything.
+        let pcm = Pcm::new();
+        pcm.running.store(true, Ordering::Release);
+        pcm.stale_after_ns.store(68_000_000, Ordering::Release);
+
+        // A fresh stream has no previous report to compare against.
+        assert!(!pcm.after_freeze());
+        // The next one is 5 ms later, as a ticking thread gives.
+        pcm.last_queried_ns
+            .store(now_ns().saturating_sub(5_000_000), Ordering::Release);
+        assert!(!pcm.after_freeze());
+        // After a five second freeze it is unmistakable, and only once: the reports
+        // that follow are 5 ms apart again.
+        pcm.last_queried_ns
+            .store(now_ns().saturating_sub(5_000_000_000), Ordering::Release);
+        assert!(pcm.after_freeze());
+        assert!(!pcm.after_freeze());
+        // A stream that was never started cannot have been frozen.
+        pcm.running.store(false, Ordering::Release);
+        pcm.last_queried_ns
+            .store(now_ns().saturating_sub(5_000_000_000), Ordering::Release);
+        assert!(!pcm.after_freeze());
     }
 
     #[test]
