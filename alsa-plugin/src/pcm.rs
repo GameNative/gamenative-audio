@@ -39,6 +39,18 @@ const FORMAT_S16_LE: c_int = 2;
 const FORMAT_S32_LE: c_int = 10;
 const FORMAT_FLOAT_LE: c_int = 14;
 
+/// The most channels this PCM accepts, and so the widest format libasound can hand it
+/// without a conversion.
+///
+/// Stereo is the device's shape, not the PCM's: the engine folds any client channel count
+/// onto the route's own, so the ceiling here is about which client requests the PCM can
+/// open at all. It is the full 32-bit `dwChannelMask` width, which covers every named
+/// Windows speaker layout — 7.1.4 (12), 9.1.6 (16), 22.2 (24) — and stops at the same
+/// number winealsa's own channel map array holds (`alsa_channel_map[32]`), so nothing
+/// above it could be routed by the layer that asked. The shim advertises the same number,
+/// and libasound checks the advertisement before this guard is reached.
+pub(crate) const MAX_CHANNELS: c_int = 32;
+
 /// How long `drain` waits for the device to play out what it holds before giving up on
 /// it. A drain that never returns would hang whatever called it.
 const DRAIN_TIMEOUT_MS: u64 = 750;
@@ -820,7 +832,7 @@ pub unsafe extern "C" fn gnaudio_alsa_hw_params(
     let Some(pcm) = (unsafe { pcm.as_ref() }) else {
         return EINVAL;
     };
-    if rate <= 0 || channels <= 0 || channels > 2 || buffer_frames == 0 {
+    if rate <= 0 || channels <= 0 || channels > MAX_CHANNELS || buffer_frames == 0 {
         return EINVAL;
     }
     if !matches!(format, FORMAT_S16_LE | FORMAT_S32_LE | FORMAT_FLOAT_LE) {
@@ -1575,6 +1587,33 @@ mod tests {
             assert_eq!(gnaudio_alsa_frame_bytes(FORMAT_FLOAT_LE, 2), 8);
             assert_eq!(gnaudio_alsa_frame_bytes(FORMAT_S16_LE, 0), 0);
             assert_eq!(gnaudio_alsa_frame_bytes(99, 2), 0);
+        }
+    }
+
+    #[test]
+    fn the_channel_ceiling_admits_surround_and_refuses_beyond_it() {
+        // A 12-channel 7.1.4 request must get past this guard — refusing it here is what
+        // left a title with a working 2-channel probe stream, a failed 12-channel stream
+        // and no audio at all. 16 (9.1.6) and 24 (22.2) are inside the ceiling too; 33 is
+        // past the full 32-bit channel mask and past winealsa's own 32-entry map, so it is
+        // refused. On a host there is no device to open, so reaching `EIO` is the
+        // "accepted" answer: the guard has passed and the open failed for the only reason
+        // a host can give.
+        let mut pcm = Pcm::new();
+        let handle = &mut pcm as *mut Pcm;
+        // SAFETY: the handle is a live `Pcm` for the duration of the call.
+        unsafe {
+            assert_eq!(
+                gnaudio_alsa_hw_params(handle, 48_000, 33, FORMAT_FLOAT_LE, 480, 1_920),
+                EINVAL
+            );
+            for channels in [2, 12, 16, 24, 32] {
+                assert_ne!(
+                    gnaudio_alsa_hw_params(handle, 48_000, channels, FORMAT_FLOAT_LE, 480, 1_920),
+                    EINVAL,
+                    "{channels} channels must be accepted"
+                );
+            }
         }
     }
 

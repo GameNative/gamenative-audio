@@ -279,7 +279,22 @@ static const snd_pcm_ioplug_callback_t gamenative_callback = {
  * either a resample we did not ask for or a device that silently runs at a rate the
  * app did not choose. The `plug` wrapper in gamenative.conf is what converts an
  * app's 44100 to this — in software, once, where it can be seen.
+ *
+ * Channels are offered up to 32 for a different reason. The device is stereo, and the
+ * engine folds any client channel count onto the device's own — that is the "route with
+ * fewer channels gets the client's folded down" path. But a request for more channels
+ * than the slave advertises is turned down by libasound's `plug` layer before this
+ * plugin is called at all: its route converter only operates over an mmap-capable
+ * slave and this ioplug is RW-only, so the hw_params call fails with EINVAL and the
+ * title gets no audio device. A game that asks for 7.1.4 was doing exactly that — a
+ * 12-channel stream that failed to open while its 2-channel probe stream succeeded and
+ * was never started. Widening the advertisement lets the engine's fold handle what
+ * `plug` cannot. 32 is the full width of a `dwChannelMask` and the size of winealsa's
+ * own channel-map array, so every named layout through 22.2 (24 channels) is inside it
+ * and nothing routable is above it.
  */
+#define GAMENATIVE_MAX_CHANNELS 32
+
 static int gamenative_set_hw_constraint(snd_pcm_ioplug_t *io) {
     static const unsigned int access_list[] = {SND_PCM_ACCESS_RW_INTERLEAVED};
     static const unsigned int format_list[] = {SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S32_LE,
@@ -296,7 +311,7 @@ static int gamenative_set_hw_constraint(snd_pcm_ioplug_t *io) {
     if (err < 0) {
         return err;
     }
-    err = snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_CHANNELS, 1, 2);
+    err = snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_CHANNELS, 1, GAMENATIVE_MAX_CHANNELS);
     if (err < 0) {
         return err;
     }

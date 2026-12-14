@@ -199,6 +199,14 @@ The same applies to channels: a route with more channels than the client gets si
 the extras, and a route with fewer gets the client's folded down (quad folds into stereo
 two planes at a time, anything folds into mono) rather than an error.
 
+The ALSA PCM advertises one to 32 channels for that reason — the full width of a
+`dwChannelMask`, covering every named layout through 22.2, and matching winealsa's own
+32-entry channel map. A client asking for more channels than the PCM advertises is refused
+by libasound's `plug` layer before the plugin is called — its conversion plugins operate
+only over an mmap-capable slave, and this ioplug is a plain read/write one — so a 7.1.4
+title would open its stereo probe stream and fail on the twelve-channel one, with no
+audio. Advertising the layouts lets the engine's fold do the work instead.
+
 Three things make a *rebuild* actually happen, and the second is the one that is easy to
 miss.
 All three are in the reference sink, `module-aaudio-sink.c`, which is why it works there:
